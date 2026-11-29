@@ -24,18 +24,35 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-# 检查包管理器
+# 识别包管理器及发行版对应的包名。
 if command -v apt-get &> /dev/null; then
-    PKG_UPDATE="apt-get update"
-    PKG_INSTALL="apt-get install -y"
+    PKG_MANAGER=apt-get
+    PKG_UPDATE=(apt-get update)
+    WHIPTAIL_PACKAGE=whiptail
+    VIM_PACKAGE=vim
+    GO_PACKAGE=golang-go
+    PROXYCHAINS_PACKAGE=proxychains4
+elif command -v dnf &> /dev/null || command -v yum &> /dev/null; then
+    if command -v dnf &> /dev/null; then
+        PKG_MANAGER=dnf
+    else
+        PKG_MANAGER=yum
+    fi
+    PKG_UPDATE=("$PKG_MANAGER" makecache)
+    WHIPTAIL_PACKAGE=newt
+    VIM_PACKAGE=vim-enhanced
+    GO_PACKAGE=golang
+    PROXYCHAINS_PACKAGE=proxychains-ng
 else
-    echo "❌ 不支持的包管理器！仅支持 apt-get。"
+    echo "❌ 找不到受支持的包管理器（apt-get、dnf、yum）。"
     exit 1
 fi
+PKG_INSTALL=("$PKG_MANAGER" install -y)
 
 # 检查 whiptail 是否存在，若不存在则安装
 if ! command -v whiptail &> /dev/null; then
-    $PKG_UPDATE && $PKG_INSTALL whiptail || exit 1
+    "${PKG_UPDATE[@]}" && "${PKG_INSTALL[@]}" "$WHIPTAIL_PACKAGE" || exit 1
+    command -v whiptail &> /dev/null || { echo "❌ 安装 $WHIPTAIL_PACKAGE 后仍找不到 whiptail。"; exit 1; }
 fi
 
 # 用户选择安装的组件
@@ -66,14 +83,28 @@ fi
 TEMP_DIR=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$TEMP_DIR"' EXIT
 
-# 下载组件需要 curl，最小化系统可能尚未安装。
+# 先补齐常用命令和后续安装需要的工具。
+MISSING_TOOLS=()
+for tool in git unzip zip; do
+    if ! command -v "$tool" &> /dev/null; then
+        MISSING_TOOLS+=("$tool")
+    fi
+done
+if ! command -v vim &> /dev/null; then
+    MISSING_TOOLS+=("$VIM_PACKAGE")
+fi
 if [[ $CHOICES =~ oh-my-zsh|zsh-plugins|nodejs|codex|bun|docker|caddy ]]; then
     if ! command -v curl &> /dev/null; then
-        $PKG_UPDATE && $PKG_INSTALL curl || exit 1
+        MISSING_TOOLS+=(curl)
     fi
 fi
+if (( ${#MISSING_TOOLS[@]} > 0 )); then
+    echo "📦 安装基础工具：${MISSING_TOOLS[*]}"
+    "${PKG_UPDATE[@]}" && "${PKG_INSTALL[@]}" "${MISSING_TOOLS[@]}" ||
+        { echo "❌ 安装基础工具失败！"; exit 1; }
+fi
 
-# 下载代理独立于 proxychains4。apt 的 HTTP 镜像仍然直连。
+# 下载代理独立于 proxychains4。软件包管理器的 HTTP 镜像仍然直连。
 if [[ $PROXY_MODE != off && $CHOICES =~ oh-my-zsh|zsh-plugins|nodejs|codex|bun|docker|caddy ]]; then
     if curl -fsSL --connect-timeout 3 --max-time 8 --proxy "$PROXY_URL" \
         https://github.com/ -o /dev/null; then
@@ -89,10 +120,20 @@ fi
 
 if [[ $CHOICES == *"proxychains4"* ]]; then
     echo "📦 检查并配置 proxychains4..."
-    if ! command -v proxychains4 &> /dev/null; then
-        $PKG_UPDATE && $PKG_INSTALL proxychains4 || exit 1
+    if ! command -v proxychains4 &> /dev/null && ! command -v proxychains &> /dev/null; then
+        "${PKG_UPDATE[@]}" && "${PKG_INSTALL[@]}" "$PROXYCHAINS_PACKAGE" ||
+            { echo "❌ 无法从已启用的软件源安装 $PROXYCHAINS_PACKAGE。"; exit 1; }
     fi
     PROXYCHAINS_CONFIG=/etc/proxychains4.conf
+    if [[ $PKG_MANAGER != apt-get ]]; then
+        for config in /etc/proxychains.conf /etc/proxychains-ng/proxychains.conf /etc/proxychains4.conf; do
+            if [[ -f $config ]]; then
+                PROXYCHAINS_CONFIG=$config
+                break
+            fi
+        done
+    fi
+    [[ -f $PROXYCHAINS_CONFIG ]] || { echo "❌ 找不到 proxychains 配置文件。"; exit 1; }
     # 使用所选的单一 SOCKS5 端点，保留代理列表前的配置。
     awk -v proxy="socks5 $PROXY_HOST $PROXY_PORT" '
         /^[[:space:]]*\[ProxyList\][[:space:]]*$/ { print; print proxy; found = 1; next }
@@ -106,19 +147,12 @@ if [[ $CHOICES == *"proxychains4"* ]]; then
     fi
 fi
 
-# 框架和插件都需要 Git。
-if [[ $CHOICES == *"oh-my-zsh"* || $CHOICES == *"zsh-plugins"* ]]; then
-    if ! command -v git &> /dev/null; then
-        $PKG_UPDATE && $PKG_INSTALL git || exit 1
-    fi
-fi
-
 # 安装 zsh
 if [[ $CHOICES == *"zsh"* ]]; then
     echo "📦 检查并安装 zsh..."
     if ! command -v zsh &> /dev/null; then
-        $PKG_UPDATE || { echo "❌ 更新包管理器失败！"; exit 1; }
-        $PKG_INSTALL zsh || { echo "❌ 安装 zsh 失败！"; exit 1; }
+        "${PKG_UPDATE[@]}" || { echo "❌ 更新包管理器失败！"; exit 1; }
+        "${PKG_INSTALL[@]}" zsh || { echo "❌ 安装 zsh 失败！"; exit 1; }
     else
         echo "✅ zsh 已安装"
     fi
@@ -224,7 +258,7 @@ fi
 if [[ $CHOICES == *"golang"* ]]; then
     echo "📦 检查并安装 Go..."
     if ! command -v go &> /dev/null; then
-        $PKG_UPDATE && $PKG_INSTALL golang-go || { echo "❌ 安装 Go 失败！"; exit 1; }
+        "${PKG_UPDATE[@]}" && "${PKG_INSTALL[@]}" "$GO_PACKAGE" || { echo "❌ 安装 Go 失败！"; exit 1; }
     fi
     go version || { echo "❌ Go 未正确安装！"; exit 1; }
 fi
@@ -245,15 +279,25 @@ fi
 if [[ $CHOICES == *"caddy"* ]]; then
     echo "🚀 安装 Caddy..."
     if ! command -v caddy &> /dev/null; then
-        curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' -o "$TEMP_DIR/caddy.key" &&
-            gpg --batch --dearmor -o "$TEMP_DIR/caddy.gpg" "$TEMP_DIR/caddy.key" &&
-            install -m 0644 "$TEMP_DIR/caddy.gpg" /usr/share/keyrings/caddy-stable-archive-keyring.gpg ||
-            { echo "❌ 下载或安装 Caddy GPG 密钥失败！"; exit 1; }
-        curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' -o "$TEMP_DIR/caddy.list" &&
-            install -m 0644 "$TEMP_DIR/caddy.list" /etc/apt/sources.list.d/caddy-stable.list ||
-            { echo "❌ 配置 Caddy 源失败！"; exit 1; }
-        $PKG_UPDATE || { echo "❌ 更新包管理器失败！"; exit 1; }
-        $PKG_INSTALL caddy || { echo "❌ 安装 Caddy 失败！"; exit 1; }
+        if [[ $PKG_MANAGER == apt-get ]]; then
+            if ! command -v gpg &> /dev/null; then
+                "${PKG_UPDATE[@]}" && "${PKG_INSTALL[@]}" gpg || exit 1
+            fi
+            install -d /usr/share/keyrings || exit 1
+            curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' -o "$TEMP_DIR/caddy.key" &&
+                gpg --batch --dearmor -o "$TEMP_DIR/caddy.gpg" "$TEMP_DIR/caddy.key" &&
+                install -m 0644 "$TEMP_DIR/caddy.gpg" /usr/share/keyrings/caddy-stable-archive-keyring.gpg ||
+                { echo "❌ 下载或安装 Caddy GPG 密钥失败！"; exit 1; }
+            curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' -o "$TEMP_DIR/caddy.list" &&
+                install -m 0644 "$TEMP_DIR/caddy.list" /etc/apt/sources.list.d/caddy-stable.list ||
+                { echo "❌ 配置 Caddy 源失败！"; exit 1; }
+        fi
+        "${PKG_UPDATE[@]}" || { echo "❌ 更新包管理器失败！"; exit 1; }
+        if [[ $PKG_MANAGER == dnf ]] && ! dnf -q list --available caddy &> /dev/null; then
+            "${PKG_INSTALL[@]}" 'dnf-command(copr)' && dnf -y copr enable @caddy/caddy ||
+                { echo "❌ 无法在当前发行版启用 Caddy 的 COPR 软件源。"; exit 1; }
+        fi
+        "${PKG_INSTALL[@]}" caddy || { echo "❌ 无法从已启用的软件源安装 Caddy。"; exit 1; }
         systemctl enable caddy && systemctl start caddy || { echo "❌ Caddy 服务启动失败！"; exit 1; }
     else
         echo "✅ Caddy 已安装"
