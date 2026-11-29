@@ -1,5 +1,23 @@
 #!/bin/bash
 
+set -o pipefail
+
+PROXY_HOST=127.0.0.1
+PROXY_PORT=${PROXY_PORT:-1080}
+PROXY_MODE=${PROXY_MODE:-auto}
+case "$PROXY_MODE" in
+    auto|on|off) ;;
+    *) echo "❌ PROXY_MODE 必须是 auto、on 或 off！" >&2; exit 1 ;;
+esac
+if [[ ! $PROXY_PORT =~ ^[1-9][0-9]{0,4}$ ]] || (( PROXY_PORT > 65535 )); then
+    echo "❌ PROXY_PORT 必须是 1 到 65535 之间的端口号！" >&2
+    exit 1
+fi
+PROXY_URL="socks5h://$PROXY_HOST:$PROXY_PORT"
+
+# 安装脚本自行选择代理，避免继承协议填错的代理设置。
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
+
 # 检查 root 权限
 if [[ $EUID -ne 0 ]]; then
     echo "❌ 此脚本需要以 root 权限运行，请使用 sudo 运行！"
@@ -8,7 +26,6 @@ fi
 
 # 检查包管理器
 if command -v apt-get &> /dev/null; then
-    PKG_MANAGER="apt-get"
     PKG_UPDATE="apt-get update"
     PKG_INSTALL="apt-get install -y"
 else
@@ -18,19 +35,20 @@ fi
 
 # 检查 whiptail 是否存在，若不存在则安装
 if ! command -v whiptail &> /dev/null; then
-    $PKG_UPDATE
-    $PKG_INSTALL whiptail
+    $PKG_UPDATE && $PKG_INSTALL whiptail || exit 1
 fi
 
 # 用户选择安装的组件
 CHOICES=$(whiptail --title "选择要安装的组件" --checklist \
 "选择要安装的组件（使用空格键选择，Enter 确认）" 20 78 10 \
-"proxychains4" "代理工具" ON \
+"proxychains4" "代理工具" OFF \
 "zsh" "Zsh Shell" ON \
 "oh-my-zsh" "Oh My Zsh 框架" ON \
 "zsh-plugins" "Zsh 插件（自动补全和高亮）" ON \
 "nodejs" "Node.js 和 npm" ON \
-"bun" "Bun 运行时" OFF \
+"codex" "OpenAI Codex CLI" OFF \
+"bun" "Bun 运行时" ON \
+"golang" "Go 编译器和工具链" ON \
 "docker" "Docker 容器引擎" ON \
 "caddy" "Caddy Web 服务器" ON 3>&1 1>&2 2>&3)
 
@@ -40,26 +58,58 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-# 检查代理（如果选择安装 proxychains4）
-if [[ $CHOICES == *"proxychains4"* ]]; then
-    echo "📡 检查代理配置..."
-    PROXY="socks5h://127.0.0.1:1080"
-    if ! curl --silent --connect-timeout 5 -x "$PROXY" https://www.google.com > /dev/null; then
-        echo "❌ 代理不可用，请检查代理配置！"
-        exit 1
+if [[ $CHOICES == *"codex"* ]] &&
+    { ! command -v node &> /dev/null || ! command -v npm &> /dev/null; }; then
+    CHOICES="$CHOICES nodejs"
+fi
+
+TEMP_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$TEMP_DIR"' EXIT
+
+# 下载组件需要 curl，最小化系统可能尚未安装。
+if [[ $CHOICES =~ oh-my-zsh|zsh-plugins|nodejs|codex|bun|docker|caddy ]]; then
+    if ! command -v curl &> /dev/null; then
+        $PKG_UPDATE && $PKG_INSTALL curl || exit 1
     fi
 fi
 
-# 安装 proxychains4
-if [[ $CHOICES == *"proxychains4"* ]]; then
-    echo "📦 检查并安装 proxychains4..."
-    if ! command -v proxychains4 &> /dev/null; then
-        echo "🔧 proxychains4 未安装，开始安装..."
-        $PKG_UPDATE || { echo "❌ 更新包管理器失败！"; exit 1; }
-        $PKG_INSTALL proxychains4 git || { echo "❌ 安装 proxychains4 失败！"; exit 1; }
-        sed -i 's/^socks4.*$/socks5 127.0.0.1 1080/' /etc/proxychains4.conf || { echo "❌ 修改 proxychains4 配置失败！"; exit 1; }
+# 下载代理独立于 proxychains4。apt 的 HTTP 镜像仍然直连。
+if [[ $PROXY_MODE != off && $CHOICES =~ oh-my-zsh|zsh-plugins|nodejs|codex|bun|docker|caddy ]]; then
+    if curl -fsSL --connect-timeout 3 --max-time 8 --proxy "$PROXY_URL" \
+        https://github.com/ -o /dev/null; then
+        export HTTPS_PROXY="$PROXY_URL"
+        echo "📡 HTTPS 下载使用 $PROXY_URL"
+    elif [[ $PROXY_MODE == on ]]; then
+        echo "❌ 无法通过 $PROXY_URL 访问 GitHub。请检查 SSH 反向转发后重试。"
+        exit 1
     else
-        echo "✅ proxychains4 已安装"
+        echo "⚠️ $PROXY_URL 不可用，HTTPS 下载将直连。"
+    fi
+fi
+
+if [[ $CHOICES == *"proxychains4"* ]]; then
+    echo "📦 检查并配置 proxychains4..."
+    if ! command -v proxychains4 &> /dev/null; then
+        $PKG_UPDATE && $PKG_INSTALL proxychains4 || exit 1
+    fi
+    PROXYCHAINS_CONFIG=/etc/proxychains4.conf
+    # 使用所选的单一 SOCKS5 端点，保留代理列表前的配置。
+    awk -v proxy="socks5 $PROXY_HOST $PROXY_PORT" '
+        /^[[:space:]]*\[ProxyList\][[:space:]]*$/ { print; print proxy; found = 1; next }
+        !found || /^[[:space:]]*(#|$)/ { print }
+        END { if (!found) { print "[ProxyList]"; print proxy } }
+    ' "$PROXYCHAINS_CONFIG" > "$TEMP_DIR/proxychains4.conf" || exit 1
+    if ! cmp -s "$PROXYCHAINS_CONFIG" "$TEMP_DIR/proxychains4.conf"; then
+        backup=$(mktemp "$PROXYCHAINS_CONFIG.backup.XXXXXX") || exit 1
+        cp -p "$PROXYCHAINS_CONFIG" "$backup" &&
+            cat "$TEMP_DIR/proxychains4.conf" > "$PROXYCHAINS_CONFIG" || exit 1
+    fi
+fi
+
+# 框架和插件都需要 Git。
+if [[ $CHOICES == *"oh-my-zsh"* || $CHOICES == *"zsh-plugins"* ]]; then
+    if ! command -v git &> /dev/null; then
+        $PKG_UPDATE && $PKG_INSTALL git || exit 1
     fi
 fi
 
@@ -74,17 +124,19 @@ if [[ $CHOICES == *"zsh"* ]]; then
     fi
 fi
 
-# 安装 oh-my-zsh
+# 安装或补全 Oh My Zsh，保留已有的插件和配置。
 if [[ $CHOICES == *"oh-my-zsh"* ]]; then
     echo "✨ 安装 oh-my-zsh..."
-    if [ ! -d "$HOME/.oh-my-zsh" ]; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 sh -c "$(curl -fsSL https://raw.github.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended || { echo "❌ 安装 oh-my-zsh 失败！"; exit 1; }
-        else
-            sh -c "$(curl -fsSL https://raw.github.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended || { echo "❌ 安装 oh-my-zsh 失败！"; exit 1; }
-        fi
+    OMZ_DIR="$HOME/.oh-my-zsh"
+    if [[ ! -f "$OMZ_DIR/oh-my-zsh.sh" ]]; then
+        git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$TEMP_DIR/oh-my-zsh" &&
+            mkdir -p "$OMZ_DIR" &&
+            cp -an "$TEMP_DIR/oh-my-zsh/." "$OMZ_DIR/" || { echo "❌ 安装 oh-my-zsh 失败！"; exit 1; }
     else
         echo "✅ oh-my-zsh 已安装"
+    fi
+    if [[ ! -e "$HOME/.zshrc" ]]; then
+        cp "$OMZ_DIR/templates/zshrc.zsh-template" "$HOME/.zshrc" || exit 1
     fi
 fi
 
@@ -93,18 +145,10 @@ if [[ $CHOICES == *"zsh-plugins"* ]]; then
     echo "🔌 安装 zsh 插件..."
     ZSH_CUSTOM="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}"
     if [ ! -d "${ZSH_CUSTOM}/plugins/zsh-autosuggestions" ]; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 git clone https://github.com/zsh-users/zsh-autosuggestions ${ZSH_CUSTOM}/plugins/zsh-autosuggestions || { echo "❌ 安装 zsh-autosuggestions 失败！"; exit 1; }
-        else
-            git clone https://github.com/zsh-users/zsh-autosuggestions ${ZSH_CUSTOM}/plugins/zsh-autosuggestions || { echo "❌ 安装 zsh-autosuggestions 失败！"; exit 1; }
-        fi
+        git clone https://github.com/zsh-users/zsh-autosuggestions "${ZSH_CUSTOM}/plugins/zsh-autosuggestions" || { echo "❌ 安装 zsh-autosuggestions 失败！"; exit 1; }
     fi
     if [ ! -d "${ZSH_CUSTOM}/plugins/zsh-syntax-highlighting" ]; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM}/plugins/zsh-syntax-highlighting || { echo "❌ 安装 zsh-syntax-highlighting 失败！"; exit 1; }
-        else
-            git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM}/plugins/zsh-syntax-highlighting || { echo "❌ 安装 zsh-syntax-highlighting 失败！"; exit 1; }
-        fi
+        git clone https://github.com/zsh-users/zsh-syntax-highlighting.git "${ZSH_CUSTOM}/plugins/zsh-syntax-highlighting" || { echo "❌ 安装 zsh-syntax-highlighting 失败！"; exit 1; }
     fi
 
     # 备份并下载 .zshrc 配置
@@ -113,33 +157,34 @@ if [[ $CHOICES == *"zsh-plugins"* ]]; then
         cp "$HOME/.zshrc" "$HOME/.zshrc.backup.$(date +%Y%m%d_%H%M%S)"
     fi
     ZSHRC_URL="https://raw.githubusercontent.com/Takpap/takpap.github.io/refs/heads/master/read.md"
-    if [[ $CHOICES == *"proxychains4"* ]]; then
-        if proxychains4 curl --output /tmp/.zshrc -fsSL "$ZSHRC_URL"; then
-            mv /tmp/.zshrc "$HOME/.zshrc"
-        else
-            echo "❌ 下载 .zshrc 失败，使用默认配置！"
-            cp /etc/skel/.zshrc "$HOME/.zshrc" || exit 1
-        fi
+    if curl -fsSL "$ZSHRC_URL" -o "$TEMP_DIR/zshrc"; then
+        awk '
+            /^[[:space:]]*source[[:space:]].*oh-my-zsh[.]sh/ && !added {
+                print "(( ${plugins[(Ie)z]} )) || plugins+=(z)"
+                added = 1
+            }
+            { print }
+            END { if (!added) exit 1 }
+        ' "$TEMP_DIR/zshrc" > "$TEMP_DIR/zshrc-with-z" &&
+            mv "$TEMP_DIR/zshrc-with-z" "$HOME/.zshrc" || {
+                echo "❌ 无法在加载 Oh My Zsh 前启用 z 插件。"
+                exit 1
+            }
     else
-        if curl --output /tmp/.zshrc -fsSL "$ZSHRC_URL"; then
-            mv /tmp/.zshrc "$HOME/.zshrc"
-        else
-            echo "❌ 下载 .zshrc 失败，使用默认配置！"
-            cp /etc/skel/.zshrc "$HOME/.zshrc" || exit 1
-        fi
+        echo "⚠️ 下载 .zshrc 失败，保留现有配置。"
     fi
 fi
 
 # 安装 Node.js
 if [[ $CHOICES == *"nodejs"* ]]; then
     echo "⬇️ 安装 Node.js（n）..."
+    INSTALL_NODE=0
     if ! command -v n &> /dev/null; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 curl -fsSL https://raw.githubusercontent.com/tj/n/master/bin/n -o /tmp/n || { echo "❌ 下载 n 失败！"; exit 1; }
-        else
-            curl -fsSL https://raw.githubusercontent.com/tj/n/master/bin/n -o /tmp/n || { echo "❌ 下载 n 失败！"; exit 1; }
-        fi
-        install -m 0755 /tmp/n /usr/local/bin/n || { echo "❌ 安装 n 失败！"; exit 1; }
+        curl -fsSL https://raw.githubusercontent.com/tj/n/master/bin/n -o "$TEMP_DIR/n" || { echo "❌ 下载 n 失败！"; exit 1; }
+        install -m 0755 "$TEMP_DIR/n" /usr/local/bin/n || { echo "❌ 安装 n 失败！"; exit 1; }
+        INSTALL_NODE=1
+    fi
+    if [[ $INSTALL_NODE == 1 ]] || ! command -v node &> /dev/null || ! command -v npm &> /dev/null; then
         n lts || { echo "❌ 安装 Node.js LTS 失败！"; exit 1; }
         n latest || { echo "❌ 安装 Node.js 最新版本失败！"; exit 1; }
     else
@@ -150,33 +195,46 @@ if [[ $CHOICES == *"nodejs"* ]]; then
     npm --version || { echo "❌ npm 未正确安装！"; exit 1; }
 fi
 
+# 安装 Codex CLI
+if [[ $CHOICES == *"codex"* ]]; then
+    echo "📦 检查并安装 OpenAI Codex CLI..."
+    if ! command -v codex &> /dev/null; then
+        npm install -g @openai/codex || { echo "❌ 安装 Codex CLI 失败！"; exit 1; }
+    fi
+    codex --version || { echo "❌ Codex CLI 未正确安装！"; exit 1; }
+fi
+
 # 安装 Bun
 if [[ $CHOICES == *"bun"* ]]; then
     echo "🍞 安装 Bun..."
+    if ! command -v bun &> /dev/null && [[ -x "$HOME/.bun/bin/bun" ]]; then
+        export PATH="$HOME/.bun/bin:$PATH"
+    fi
     if ! command -v bun &> /dev/null; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 curl -fsSL https://bun.sh/install | bash || { echo "❌ 安装 Bun 失败！"; exit 1; }
-        else
-            curl -fsSL https://bun.sh/install | bash || { echo "❌ 安装 Bun 失败！"; exit 1; }
-        fi
+        curl -fsSL https://bun.sh/install | bash || { echo "❌ 安装 Bun 失败！"; exit 1; }
         echo 'export PATH="$HOME/.bun/bin:$PATH"' >> "$HOME/.zshrc"
+        export PATH="$HOME/.bun/bin:$PATH"
     else
         echo "✅ Bun 已安装"
     fi
     bun --version || { echo "❌ Bun 未正确安装！"; exit 1; }
 fi
 
+# 安装 Go
+if [[ $CHOICES == *"golang"* ]]; then
+    echo "📦 检查并安装 Go..."
+    if ! command -v go &> /dev/null; then
+        $PKG_UPDATE && $PKG_INSTALL golang-go || { echo "❌ 安装 Go 失败！"; exit 1; }
+    fi
+    go version || { echo "❌ Go 未正确安装！"; exit 1; }
+fi
+
 # 安装 Docker
 if [[ $CHOICES == *"docker"* ]]; then
     echo "🐳 安装 Docker..."
     if ! command -v docker &> /dev/null; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 curl -fsSL https://get.docker.com -o /tmp/get-docker.sh || { echo "❌ 下载 Docker 安装脚本失败！"; exit 1; }
-            proxychains4 sh /tmp/get-docker.sh || { echo "❌ 安装 Docker 失败！"; exit 1; }
-        else
-            curl -fsSL https://get.docker.com -o /tmp/get-docker.sh || { echo "❌ 下载 Docker 安装脚本失败！"; exit 1; }
-            sh /tmp/get-docker.sh || { echo "❌ 安装 Docker 失败！"; exit 1; }
-        fi
+        curl -fsSL https://get.docker.com -o "$TEMP_DIR/get-docker.sh" || { echo "❌ 下载 Docker 安装脚本失败！"; exit 1; }
+        sh "$TEMP_DIR/get-docker.sh" || { echo "❌ 安装 Docker 失败！"; exit 1; }
         systemctl enable docker && systemctl start docker || { echo "❌ Docker 服务启动失败！"; exit 1; }
     else
         echo "✅ Docker 已安装"
@@ -187,13 +245,13 @@ fi
 if [[ $CHOICES == *"caddy"* ]]; then
     echo "🚀 安装 Caddy..."
     if ! command -v caddy &> /dev/null; then
-        if [[ $CHOICES == *"proxychains4"* ]]; then
-            proxychains4 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg || { echo "❌ 下载 Caddy GPG 密钥失败！"; exit 1; }
-            proxychains4 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list || { echo "❌ 配置 Caddy 源失败！"; exit 1; }
-        else
-            curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg || { echo "❌ 下载 Caddy GPG 密钥失败！"; exit 1; }
-            curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list || { echo "❌ 配置 Caddy 源失败！"; exit 1; }
-        fi
+        curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' -o "$TEMP_DIR/caddy.key" &&
+            gpg --batch --dearmor -o "$TEMP_DIR/caddy.gpg" "$TEMP_DIR/caddy.key" &&
+            install -m 0644 "$TEMP_DIR/caddy.gpg" /usr/share/keyrings/caddy-stable-archive-keyring.gpg ||
+            { echo "❌ 下载或安装 Caddy GPG 密钥失败！"; exit 1; }
+        curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' -o "$TEMP_DIR/caddy.list" &&
+            install -m 0644 "$TEMP_DIR/caddy.list" /etc/apt/sources.list.d/caddy-stable.list ||
+            { echo "❌ 配置 Caddy 源失败！"; exit 1; }
         $PKG_UPDATE || { echo "❌ 更新包管理器失败！"; exit 1; }
         $PKG_INSTALL caddy || { echo "❌ 安装 Caddy 失败！"; exit 1; }
         systemctl enable caddy && systemctl start caddy || { echo "❌ Caddy 服务启动失败！"; exit 1; }
@@ -205,8 +263,9 @@ fi
 # 设置默认 shell 为 zsh（如果选择了 zsh）
 if [[ $CHOICES == *"zsh"* ]]; then
     echo "⚙️ 设置默认 shell 为 zsh..."
-    if [ "$SHELL" != "$(which zsh)" ]; then
-        chsh -s $(which zsh) || { echo "❌ 设置默认 shell 失败！"; exit 1; }
+    ZSH_BIN=$(command -v zsh) || exit 1
+    if [[ $(getent passwd "$(id -u)" | cut -d: -f7) != "$ZSH_BIN" ]]; then
+        chsh -s "$ZSH_BIN" || { echo "❌ 设置默认 shell 失败！"; exit 1; }
     fi
 fi
 
