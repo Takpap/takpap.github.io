@@ -104,6 +104,28 @@ if (( ${#MISSING_TOOLS[@]} > 0 )); then
         { echo "❌ 安装基础工具失败！"; exit 1; }
 fi
 
+# 为运行脚本的账户补齐 Git 全局默认值，保留已有设置。
+echo "⚙️ 设置 Git 全局默认值..."
+GIT_HOST_NAME=$(hostname -s) || { echo "❌ 无法读取服务器主机名！"; exit 1; }
+while read -r key value; do
+    if ! git config --global --get "$key" > /dev/null; then
+        git config --global "$key" "$value" ||
+            { echo "❌ 设置 Git 配置 $key 失败！"; exit 1; }
+    fi
+done <<GIT_DEFAULTS
+user.name $GIT_HOST_NAME
+user.email takpap@qq.com
+init.defaultBranch main
+fetch.prune true
+push.default simple
+pull.rebase true
+color.ui auto
+alias.st status --short --branch
+alias.co checkout
+alias.br branch
+alias.lg log --graph --oneline --decorate --all
+GIT_DEFAULTS
+
 # 下载代理独立于 proxychains4。软件包管理器的 HTTP 镜像仍然直连。
 if [[ $PROXY_MODE != off && $CHOICES =~ oh-my-zsh|zsh-plugins|nodejs|codex|bun|docker|caddy ]]; then
     if curl -fsSL --connect-timeout 3 --max-time 8 --proxy "$PROXY_URL" \
