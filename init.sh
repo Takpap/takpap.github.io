@@ -269,12 +269,20 @@ if [[ $CHOICES == *"bun"* ]]; then
     fi
     if ! command -v bun &> /dev/null; then
         curl -fsSL https://bun.sh/install | bash || { echo "❌ 安装 Bun 失败！"; exit 1; }
-        echo 'export PATH="$HOME/.bun/bin:$PATH"' >> "$HOME/.zshrc"
         export PATH="$HOME/.bun/bin:$PATH"
     else
         echo "✅ Bun 已安装"
     fi
     bun --version || { echo "❌ Bun 未正确安装！"; exit 1; }
+fi
+
+# .zshrc 可能刚被重新生成，已安装的 Bun 也需要恢复 PATH。
+if [[ -x "$HOME/.bun/bin/bun" ]]; then
+    BUN_PATH_LINE='[[ ":$PATH:" == *":$HOME/.bun/bin:"* ]] || export PATH="$HOME/.bun/bin:$PATH"'
+    if ! grep -Fxq -- "$BUN_PATH_LINE" "$HOME/.zshrc" 2>/dev/null; then
+        printf '\n%s\n' "$BUN_PATH_LINE" >> "$HOME/.zshrc" ||
+            { echo "❌ 无法将 Bun 加入 Zsh 的 PATH！"; exit 1; }
+    fi
 fi
 
 # 安装 Go
