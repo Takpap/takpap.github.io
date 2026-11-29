@@ -194,14 +194,15 @@ if [[ $CHOICES == *"zsh-plugins"* ]]; then
     if curl -fsSL "$ZSHRC_URL" -o "$TEMP_DIR/zshrc"; then
         awk '
             /^[[:space:]]*source[[:space:]].*oh-my-zsh[.]sh/ && !added {
+                print "plugins=(\"${(@)plugins:#command-not-found}\")"
                 print "(( ${plugins[(Ie)z]} )) || plugins+=(z)"
                 added = 1
             }
             { print }
             END { if (!added) exit 1 }
-        ' "$TEMP_DIR/zshrc" > "$TEMP_DIR/zshrc-with-z" &&
-            mv "$TEMP_DIR/zshrc-with-z" "$HOME/.zshrc" || {
-                echo "❌ 无法在加载 Oh My Zsh 前启用 z 插件。"
+        ' "$TEMP_DIR/zshrc" > "$TEMP_DIR/zshrc-configured" &&
+            mv "$TEMP_DIR/zshrc-configured" "$HOME/.zshrc" || {
+                echo "❌ 无法在加载 Oh My Zsh 前设置插件。"
                 exit 1
             }
     else
